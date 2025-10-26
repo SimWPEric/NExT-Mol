@@ -425,12 +425,33 @@ class LLMPL(L.LightningModule):
         return sampled_sequences
 
 
-    def forward(self, selfies_batch):
+    def forward(self, selfies_batch, text_batch=None):
+        """
+        Forward pass with optional text input for multi-modal learning
+        Args:
+            selfies_batch: SMILES data from MoLLaMA with input_ids and attention_mask
+            text_batch: Optional text data (list of strings). If None, only SMILES is used
+        Returns:
+            lm_loss: Language modeling loss
+            avg_nll: Average negative log-likelihood
+        """
+        # Get SMILES embeddings from MoLLaMA
+        smiles_embed = self.encode_smiles(selfies_batch)
+
+        # If text is provided, fuse with SMILES using Q-Former
+        if text_batch is not None:
+            text_embed = self.encode_text(text_batch)
+            fused_embed = self.qformer(smiles_embed, text_embed)
+            combined_embed = torch.cat([fused_embed, text_embed], dim=1)
+        else:
+            combined_embed = smiles_embed
+
+        # Handle context conditioning (e.g., for property-guided generation)
         if hasattr(selfies_batch, "context"):
             context_length = 4
-            token_embeds = self.llm_model.get_input_embeddings()(selfies_batch.input_ids)
             condition_embeds = self.create_condition_prompt(selfies_batch.context)
-            inputs_embeds = torch.cat([condition_embeds, token_embeds], dim=1)
+            inputs_embeds = torch.cat([condition_embeds, combined_embed], dim=1)
+
             soft_prompt_attention = torch.ones((selfies_batch.attention_mask.shape[0], context_length),
                                             device=selfies_batch.attention_mask.device)
             attention_mask = torch.cat([soft_prompt_attention, selfies_batch.attention_mask], dim=1)
@@ -439,22 +460,17 @@ class LLMPL(L.LightningModule):
                                     device=selfies_batch.input_ids.device)
             targets = torch.cat([ignore_prefix, selfies_batch.input_ids], dim=1)
             targets = targets.masked_fill(~attention_mask.bool(), -100)
-
-            outputs = self.llm_model(inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                return_dict=True,
-                # labels=target,
-                output_hidden_states=True)
         else:
             context_length = 0
-            input_ids = selfies_batch.input_ids
+            inputs_embeds = combined_embed
             attention_mask = selfies_batch.attention_mask
             targets = selfies_batch.input_ids.masked_fill(~selfies_batch.attention_mask.bool(), -100)
-            outputs = self.llm_model(input_ids=input_ids,
-                attention_mask=attention_mask,
-                return_dict=True,
-                # labels=targets,
-                output_hidden_states=True)
+
+        outputs = self.llm_model(inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            return_dict=True,
+            # labels=targets,
+            output_hidden_states=True)
 
         lm_loss, avg_nll = obtain_loss_and_ppl(outputs.logits, targets, attention_mask, True, context_length)
         return lm_loss, avg_nll
