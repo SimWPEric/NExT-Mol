@@ -516,6 +516,13 @@ class LLMPL(L.LightningModule):
         parser.add_argument('--init_checkpoint', type=str, default=None)
         parser.add_argument('--skip_eval', action='store_true', default=False)
 
+        # T5 configuration
+        parser.add_argument('--t5_model', type=str, default="google/t5-base", help='T5 model name or path for text encoding')
+        parser.add_argument('--t5_tune', type=str, default='freeze', help='Fine-tuning strategy for T5: freeze, full, or lora')
+        # Q-Former configuration
+        parser.add_argument('--qformer_heads', type=int, default=8, help='Number of attention heads in Q-Former')
+        parser.add_argument('--qformer_intermediate', type=int, default=2048, help='Intermediate dimension in Q-Former FFN')
+
         return parent_parser
 
     def sample_selfies(
