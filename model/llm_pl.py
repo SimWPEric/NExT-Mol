@@ -20,6 +20,7 @@ from tqdm import tqdm
 from evaluation.eval_functions import get_2D_edm_metric
 from torch.nn import CrossEntropyLoss
 import torch.nn as nn
+from model.qformer import QFormerLayer
 
 class LinearWarmupCosineLRSchedulerV2:
     def __init__(
@@ -215,6 +216,12 @@ class LLMPL(L.LightningModule):
             self.t5_model = get_peft_model(self.t5_model, lora_config)
         t5_hidden_size = self.t5_model.config.d_model
         self.t5_projection = nn.Linear(t5_hidden_size, self.hidden_size)
+
+        self.qformer = QFormerLayer(
+            hidden_size=self.hidden_size,
+            num_attention_heads=args.qformer_heads,
+            intermediate_size=args.qformer_intermediate
+        )
 
         self.condition_mlp = torch.nn.Sequential(
             torch.nn.Linear(1, self.hidden_size * 4),
