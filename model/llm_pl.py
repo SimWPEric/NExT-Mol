@@ -232,6 +232,39 @@ class LLMPL(L.LightningModule):
         self.property_distribution = property_distribution
 
         self.save_hyperparameters(args)
+    
+    def encode_text(self, text_batch):
+        """
+        Encode text using T5 and project to LLM hidden size
+        Args:
+            text_batch: List of text strings
+        Returns:
+            text_embed: Projected text embeddings [batch_size, seq_len, hidden_size]
+        """
+        text_tokens = self.t5_tokenizer(
+            text_batch,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=512
+        ).to(self.device)
+
+        text_outputs = self.t5_model(**text_tokens)
+        text_embed = text_outputs.last_hidden_state  # [batch_size, seq_len, hidden_size]
+        text_embed = self.t5_projection(text_embed)
+        return text_embed
+
+    def encode_smiles(self, smiles_batch):
+        """
+        Get SMILES embeddings from MoLLaMA (pre-tokenized input)
+        Args:
+            smiles_batch: Tokenized SMILES batch with input_ids and attention_mask
+        Returns:
+            smiles_embed: SMILES embeddings [batch_size, seq_len, hidden_size]
+        """
+        smiles_embed = self.llm_model.get_input_embeddings()(smiles_batch.input_ids)
+        return smiles_embed
+
 
     def training_step(self, batch, batch_idx):
         if self.scheduler:
