@@ -10,7 +10,7 @@ from torch import optim
 import lightning as L
 from transformers import AutoTokenizer
 # from model.modeling_llama import LlamaForCausalLM, LlamaConfig
-from transformers import LlamaForCausalLM, LlamaConfig
+from transformers import LlamaForCausalLM, LlamaConfig, T5EncoderModel
 from peft import get_peft_model, LoraConfig
 from model.help_funcs import AttrDict
 from pathlib import Path
@@ -19,6 +19,7 @@ from rdkit import Chem
 from tqdm import tqdm
 from evaluation.eval_functions import get_2D_edm_metric
 from torch.nn import CrossEntropyLoss
+import torch.nn as nn
 
 class LinearWarmupCosineLRSchedulerV2:
     def __init__(
@@ -199,6 +200,22 @@ class LLMPL(L.LightningModule):
         self.resize_token_embeddings(self.tokenizer)
 
         self.hidden_size = self.llm_model.config.hidden_size
+
+        self.t5_model = T5EncoderModel.from_pretrained(args.t5_model)
+        if args.t5_tune == 'freeze':
+            for param in self.t5_model.parameters():
+                param.requires_grad = False
+        elif args.t5_tune == 'lora':
+            lora_config = LoraConfig(
+                r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=args.lora_dropout,
+                target_modules=["q_proj", "v_proj"]
+            )
+            self.t5_model = get_peft_model(self.t5_model, lora_config)
+        t5_hidden_size = self.t5_model.config.d_model
+        self.t5_projection = nn.Linear(t5_hidden_size, self.hidden_size)
+
         self.condition_mlp = torch.nn.Sequential(
             torch.nn.Linear(1, self.hidden_size * 4),
             torch.nn.GELU(),
