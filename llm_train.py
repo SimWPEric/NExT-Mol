@@ -34,7 +34,7 @@ def main(args):
     L.seed_everything(seed)
 
     # tokenizer
-    tokenizer = LLMPL.init_tokenizer(args)
+    tokenizer, t5_tokenizer = LLMPL.init_tokenizer(args)
     print('before inserting total tokens:', len(tokenizer))
 
     if args.dataset == 'QM9':

@@ -122,7 +122,8 @@ class LLMPL(L.LightningModule):
         tokenizer = AutoTokenizer.from_pretrained(args.llm_model)
         tokenizer.add_bos_token = True
         tokenizer.add_eos_token = True
-        return tokenizer
+        t5_tokenizer = AutoTokenizer.from_pretrained(args.t5_model)
+        return tokenizer, t5_tokenizer
 
     @classmethod
     def init_llm(cls, args):
@@ -189,7 +190,7 @@ class LLMPL(L.LightningModule):
         ## init llm
         self.llm_model = self.init_llm(args)
         if tokenizer is None:
-            self.tokenizer = self.init_tokenizer(args)
+            self.tokenizer, self.t5_tokenizer = self.init_tokenizer(args)
         else:
             self.tokenizer = tokenizer
 
