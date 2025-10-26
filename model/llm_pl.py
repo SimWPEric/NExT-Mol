@@ -178,7 +178,7 @@ class LLMPL(L.LightningModule):
             tokenizer = self.tokenizer
         self.llm_model.resize_token_embeddings(len(tokenizer))
 
-    def __init__(self, args, tokenizer=None, max_sf_tokens=30, property_distribution=None):
+    def __init__(self, args, tokenizer=None, t5_tokenizer=None, max_sf_tokens=30, property_distribution=None):
         super().__init__()
         if isinstance(args, dict):
             args = AttrDict(**args)
@@ -193,6 +193,7 @@ class LLMPL(L.LightningModule):
             self.tokenizer, self.t5_tokenizer = self.init_tokenizer(args)
         else:
             self.tokenizer = tokenizer
+            self.t5_tokenizer = t5_tokenizer
 
         self.delta_train = False
         self.resize_token_embeddings(self.tokenizer)
