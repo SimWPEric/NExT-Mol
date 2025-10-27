@@ -5,7 +5,7 @@ import warnings
 import lightning as L
 import lightning.pytorch.callbacks as plc
 from lightning.pytorch.loggers import CSVLogger
-from data_provider.data_module import QM9DataModule, QM9LMDataModule, GeomDrugsLMDataModule
+from data_provider.data_module import QFormerDataModule, QM9DataModule, QM9LMDataModule, GeomDrugsLMDataModule
 from data_provider.geom_drugs_jodo_dm import GeomDrugsJODODM
 from model.llm_pl import LLMPL
 
@@ -43,6 +43,8 @@ def main(args):
         dm = GeomDrugsLMDataModule(args.root, args.num_workers, args.batch_size, tokenizer, args)
     elif args.dataset == 'GeomDrugs-JODO':
         dm = GeomDrugsJODODM(args.root, args.num_workers, args.batch_size, tokenizer, args)
+    elif args.dataset == 'QFormer':
+        dm = QFormerDataModule(args.root, args.num_workers, args.batch_size, tokenizer, t5_tokenizer, args)
     else:
         raise NotImplementedError(f"dataset {args.dataset} not implemented")
     print('after inserting total tokens:', len(tokenizer))

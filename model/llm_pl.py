@@ -270,7 +270,15 @@ class LLMPL(L.LightningModule):
         if self.scheduler:
             self.scheduler.step(self.trainer.global_step)
 
-        if self.aug_inv > 0:
+        if isinstance(batch, (list, tuple)) and len(batch) == 2:
+            selfies_batch, text_batch = batch
+            lm_loss, _ = self.forward(selfies_batch, text_batch)
+
+            batch_size = selfies_batch.input_ids.shape[0]
+            self.log('lr', self.trainer.optimizers[0].param_groups[0]['lr'], sync_dist=True, batch_size=batch_size)
+            self.log('train_lm_loss', lm_loss, sync_dist=True, batch_size=batch_size)
+            return lm_loss
+        elif self.aug_inv > 0:
             selfies_batch0, selfies_batch1 = batch
             lm_loss0, ppl0 = self.forward(selfies_batch0)
             lm_loss1, ppl1 = self.forward(selfies_batch1)
@@ -303,7 +311,12 @@ class LLMPL(L.LightningModule):
         if not train_epoch_condition and not eval_condition:
             return
 
-        if self.aug_inv > 0:
+        if isinstance(batch, (list, tuple)) and len(batch) == 2 and isinstance(batch[1], list):
+            selfies_batch, text_batch = batch
+            lm_loss, _ = self.forward(selfies_batch, text_batch)
+            batch_size = selfies_batch.input_ids.shape[0]
+            self.log("val_lm_loss", lm_loss, sync_dist=True, batch_size=batch_size)
+        elif self.aug_inv > 0:
             selfies_batch0, selfies_batch1 = batch
             lm_loss0, ppl0 = self.forward(selfies_batch0)
             lm_loss1, ppl1 = self.forward(selfies_batch1)
