@@ -21,6 +21,7 @@ from rdkit.Chem.rdchem import BondType as BT
 from data_provider.property_distribution import DistributionPropertyV2 as DistributionProperty
 from data_provider.node_distribution import get_node_dist
 from data_provider.diffusion_data_module_v2 import EdgeComCondTransform
+import pandas as pd
 
 def collate_tokens_coords(
     values,
@@ -1203,6 +1204,104 @@ class GeomDrugsLMDataModule(L.LightningDataModule):
         parser.add_argument('--addHs', action='store_true', default=False)
         parser.add_argument('--not_aug_rotation', action='store_true', default=False)
         return parent_parser
+
+
+class QFormerDataset(Dataset):
+    def __init__(self, txt_path, tokenizer, t5_tokenizer, max_len=512):
+        """
+        Args:
+            txt_path: Path to Smiles_IonizableLipids_Y2.txt
+            tokenizer: MoLLaMA tokenizer (for SELFIES/SMILES)
+            t5_tokenizer: T5 tokenizer (for text prompts)
+        """
+        self.tokenizer = tokenizer
+        self.t5_tokenizer = t5_tokenizer
+        self.max_len = max_len
+
+        # Load data
+        self.df = pd.read_csv(txt_path, sep='\t')
+
+        # Convert SMILES → SELFIES
+        self.df['selfies'] = self.df['Smiles'].apply(lambda s: sf.encoder(s) if Chem.MolFromSmiles(s) else None)
+        self.df = self.df.dropna(subset=['selfies']).reset_index(drop=True)
+
+        # Build text templates
+        self.df['text'] = self.df.apply(
+            lambda row: f"Here is an ionisable lipid named {row['Ionizable_Lipid_ID']}. "
+                        f"Its mRNA trans efficiency is {row['Y2']}.",
+            axis=1
+        )
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+
+        selfies_tokens = self.tokenizer(
+            row['selfies'],
+            return_tensors="pt",
+            padding="max_length",
+            truncation=True,
+            max_length=self.max_len,
+        )
+
+        selfies_batch = {
+            "input_ids": selfies_tokens.input_ids.squeeze(0),
+            "attention_mask": selfies_tokens.attention_mask.squeeze(0)
+        }
+
+        text_batch = row['text']
+
+        return selfies_batch, text_batch
+    
+class QFormerDataModule(L.LightningDataModule):
+    def __init__(self, root, num_workers, batch_size, tokenizer, t5_tokenizer, args):
+        super().__init__()
+        self.root = root
+        self.num_workers = num_workers
+        self.batch_size = batch_size
+        self.tokenizer = tokenizer
+        self.t5_tokenizer = t5_tokenizer
+        self.args = args
+
+    def setup(self, stage=None):
+        txt_path = self.root / 'Smiles_IonizableLipids_Y2.txt'
+        dataset = QFormerDataset(txt_path, self.tokenizer, self.t5_tokenizer)
+        total_len = len(dataset)
+        train_len = int(0.8 * total_len)
+        val_len = total_len - train_len
+        self.train_dataset, self.val_dataset = torch.utils.data.random_split(dataset, [train_len, val_len])
+
+    def train_dataloader(self):
+        return DataLoader(
+            self.train_dataset,
+            batch_size=self.batch_size,
+            shuffle=True,
+            num_workers=self.num_workers,
+            collate_fn=self.collate_fn
+        )
+
+    def val_dataloader(self):
+        return DataLoader(
+            self.val_dataset,
+            batch_size=self.batch_size,
+            shuffle=False,
+            num_workers=self.num_workers,
+            collate_fn=self.collate_fn
+        )
+
+    @staticmethod
+    def collate_fn(batch):
+        """Batch = list of (selfies_batch, text_batch)"""
+        selfies_list, text_list = zip(*batch)
+
+        input_ids = torch.stack([x["input_ids"] for x in selfies_list])
+        attention_mask = torch.stack([x["attention_mask"] for x in selfies_list])
+        selfies_batch = {"input_ids": input_ids, "attention_mask": attention_mask}
+
+        text_batch = list(text_list)
+        return selfies_batch, text_batch
 
 if __name__ == '__main__':
     from transformers import AutoTokenizer

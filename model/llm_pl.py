@@ -10,7 +10,7 @@ from torch import optim
 import lightning as L
 from transformers import AutoTokenizer
 # from model.modeling_llama import LlamaForCausalLM, LlamaConfig
-from transformers import LlamaForCausalLM, LlamaConfig
+from transformers import LlamaForCausalLM, LlamaConfig, T5EncoderModel
 from peft import get_peft_model, LoraConfig
 from model.help_funcs import AttrDict
 from pathlib import Path
@@ -19,6 +19,8 @@ from rdkit import Chem
 from tqdm import tqdm
 from evaluation.eval_functions import get_2D_edm_metric
 from torch.nn import CrossEntropyLoss
+import torch.nn as nn
+from model.qformer import QFormerLayer
 
 class LinearWarmupCosineLRSchedulerV2:
     def __init__(
@@ -122,7 +124,8 @@ class LLMPL(L.LightningModule):
         tokenizer = AutoTokenizer.from_pretrained(args.llm_model)
         tokenizer.add_bos_token = True
         tokenizer.add_eos_token = True
-        return tokenizer
+        t5_tokenizer = AutoTokenizer.from_pretrained(args.t5_model)
+        return tokenizer, t5_tokenizer
 
     @classmethod
     def init_llm(cls, args):
@@ -177,7 +180,7 @@ class LLMPL(L.LightningModule):
             tokenizer = self.tokenizer
         self.llm_model.resize_token_embeddings(len(tokenizer))
 
-    def __init__(self, args, tokenizer=None, max_sf_tokens=30, property_distribution=None):
+    def __init__(self, args, tokenizer=None, t5_tokenizer=None, max_sf_tokens=30, property_distribution=None):
         super().__init__()
         if isinstance(args, dict):
             args = AttrDict(**args)
@@ -189,14 +192,37 @@ class LLMPL(L.LightningModule):
         ## init llm
         self.llm_model = self.init_llm(args)
         if tokenizer is None:
-            self.tokenizer = self.init_tokenizer(args)
+            self.tokenizer, self.t5_tokenizer = self.init_tokenizer(args)
         else:
             self.tokenizer = tokenizer
+            self.t5_tokenizer = t5_tokenizer
 
         self.delta_train = False
         self.resize_token_embeddings(self.tokenizer)
 
         self.hidden_size = self.llm_model.config.hidden_size
+
+        self.t5_model = T5EncoderModel.from_pretrained(args.t5_model)
+        if args.t5_tune == 'freeze':
+            for param in self.t5_model.parameters():
+                param.requires_grad = False
+        elif args.t5_tune == 'lora':
+            lora_config = LoraConfig(
+                r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=args.lora_dropout,
+                target_modules=["q_proj", "v_proj"]
+            )
+            self.t5_model = get_peft_model(self.t5_model, lora_config)
+        t5_hidden_size = self.t5_model.config.d_model
+        self.t5_projection = nn.Linear(t5_hidden_size, self.hidden_size)
+
+        self.qformer = QFormerLayer(
+            hidden_size=self.hidden_size,
+            num_attention_heads=args.qformer_heads,
+            intermediate_size=args.qformer_intermediate
+        )
+
         self.condition_mlp = torch.nn.Sequential(
             torch.nn.Linear(1, self.hidden_size * 4),
             torch.nn.GELU(),
@@ -206,12 +232,53 @@ class LLMPL(L.LightningModule):
         self.property_distribution = property_distribution
 
         self.save_hyperparameters(args)
+    
+    def encode_text(self, text_batch):
+        """
+        Encode text using T5 and project to LLM hidden size
+        Args:
+            text_batch: List of text strings
+        Returns:
+            text_embed: Projected text embeddings [batch_size, seq_len, hidden_size]
+        """
+        text_tokens = self.t5_tokenizer(
+            text_batch,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=512
+        ).to(self.device)
+
+        text_outputs = self.t5_model(**text_tokens)
+        text_embed = text_outputs.last_hidden_state  # [batch_size, seq_len, hidden_size]
+        text_embed = self.t5_projection(text_embed)
+        return text_embed
+
+    def encode_smiles(self, smiles_batch):
+        """
+        Get SMILES embeddings from MoLLaMA (pre-tokenized input)
+        Args:
+            smiles_batch: Tokenized SMILES batch with input_ids and attention_mask
+        Returns:
+            smiles_embed: SMILES embeddings [batch_size, seq_len, hidden_size]
+        """
+        smiles_embed = self.llm_model.get_input_embeddings()(smiles_batch.input_ids)
+        return smiles_embed
+
 
     def training_step(self, batch, batch_idx):
         if self.scheduler:
             self.scheduler.step(self.trainer.global_step)
 
-        if self.aug_inv > 0:
+        if isinstance(batch, (list, tuple)) and len(batch) == 2:
+            selfies_batch, text_batch = batch
+            lm_loss, _ = self.forward(selfies_batch, text_batch)
+
+            batch_size = selfies_batch.input_ids.shape[0]
+            self.log('lr', self.trainer.optimizers[0].param_groups[0]['lr'], sync_dist=True, batch_size=batch_size)
+            self.log('train_lm_loss', lm_loss, sync_dist=True, batch_size=batch_size)
+            return lm_loss
+        elif self.aug_inv > 0:
             selfies_batch0, selfies_batch1 = batch
             lm_loss0, ppl0 = self.forward(selfies_batch0)
             lm_loss1, ppl1 = self.forward(selfies_batch1)
@@ -244,7 +311,12 @@ class LLMPL(L.LightningModule):
         if not train_epoch_condition and not eval_condition:
             return
 
-        if self.aug_inv > 0:
+        if isinstance(batch, (list, tuple)) and len(batch) == 2 and isinstance(batch[1], list):
+            selfies_batch, text_batch = batch
+            lm_loss, _ = self.forward(selfies_batch, text_batch)
+            batch_size = selfies_batch.input_ids.shape[0]
+            self.log("val_lm_loss", lm_loss, sync_dist=True, batch_size=batch_size)
+        elif self.aug_inv > 0:
             selfies_batch0, selfies_batch1 = batch
             lm_loss0, ppl0 = self.forward(selfies_batch0)
             lm_loss1, ppl1 = self.forward(selfies_batch1)
@@ -366,12 +438,33 @@ class LLMPL(L.LightningModule):
         return sampled_sequences
 
 
-    def forward(self, selfies_batch):
+    def forward(self, selfies_batch, text_batch=None):
+        """
+        Forward pass with optional text input for multi-modal learning
+        Args:
+            selfies_batch: SMILES data from MoLLaMA with input_ids and attention_mask
+            text_batch: Optional text data (list of strings). If None, only SMILES is used
+        Returns:
+            lm_loss: Language modeling loss
+            avg_nll: Average negative log-likelihood
+        """
+        # Get SMILES embeddings from MoLLaMA
+        smiles_embed = self.encode_smiles(selfies_batch)
+
+        # If text is provided, fuse with SMILES using Q-Former
+        if text_batch is not None:
+            text_embed = self.encode_text(text_batch)
+            fused_embed = self.qformer(smiles_embed, text_embed)
+            combined_embed = torch.cat([fused_embed, text_embed], dim=1)
+        else:
+            combined_embed = smiles_embed
+
+        # Handle context conditioning (e.g., for property-guided generation)
         if hasattr(selfies_batch, "context"):
             context_length = 4
-            token_embeds = self.llm_model.get_input_embeddings()(selfies_batch.input_ids)
             condition_embeds = self.create_condition_prompt(selfies_batch.context)
-            inputs_embeds = torch.cat([condition_embeds, token_embeds], dim=1)
+            inputs_embeds = torch.cat([condition_embeds, combined_embed], dim=1)
+
             soft_prompt_attention = torch.ones((selfies_batch.attention_mask.shape[0], context_length),
                                             device=selfies_batch.attention_mask.device)
             attention_mask = torch.cat([soft_prompt_attention, selfies_batch.attention_mask], dim=1)
@@ -380,22 +473,17 @@ class LLMPL(L.LightningModule):
                                     device=selfies_batch.input_ids.device)
             targets = torch.cat([ignore_prefix, selfies_batch.input_ids], dim=1)
             targets = targets.masked_fill(~attention_mask.bool(), -100)
-
-            outputs = self.llm_model(inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                return_dict=True,
-                # labels=target,
-                output_hidden_states=True)
         else:
             context_length = 0
-            input_ids = selfies_batch.input_ids
+            inputs_embeds = combined_embed
             attention_mask = selfies_batch.attention_mask
             targets = selfies_batch.input_ids.masked_fill(~selfies_batch.attention_mask.bool(), -100)
-            outputs = self.llm_model(input_ids=input_ids,
-                attention_mask=attention_mask,
-                return_dict=True,
-                # labels=targets,
-                output_hidden_states=True)
+
+        outputs = self.llm_model(inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            return_dict=True,
+            # labels=targets,
+            output_hidden_states=True)
 
         lm_loss, avg_nll = obtain_loss_and_ppl(outputs.logits, targets, attention_mask, True, context_length)
         return lm_loss, avg_nll
@@ -440,6 +528,13 @@ class LLMPL(L.LightningModule):
         parser.add_argument('--optimizer', type=str, default='adamw', help='type of scheduler')
         parser.add_argument('--init_checkpoint', type=str, default=None)
         parser.add_argument('--skip_eval', action='store_true', default=False)
+
+        # T5 configuration
+        parser.add_argument('--t5_model', type=str, default="google/t5-base", help='T5 model name or path for text encoding')
+        parser.add_argument('--t5_tune', type=str, default='freeze', help='Fine-tuning strategy for T5: freeze, full, or lora')
+        # Q-Former configuration
+        parser.add_argument('--qformer_heads', type=int, default=8, help='Number of attention heads in Q-Former')
+        parser.add_argument('--qformer_intermediate', type=int, default=2048, help='Intermediate dimension in Q-Former FFN')
 
         return parent_parser
 
